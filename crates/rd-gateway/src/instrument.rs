@@ -199,24 +199,18 @@ fn prologue_end(text: &str) -> usize {
 pub fn inject_prelude(html: &str, prelude: &str) -> String {
     let tag = format!("<script>{prelude}</script>");
     let lower = html.to_ascii_lowercase();
-    let find_open = |name: &str| -> Option<usize> {
-        let mut from = 0;
-        while let Some(i) = lower[from..].find(name) {
-            let at = from + i;
-            let next = lower.as_bytes().get(at + name.len()).copied();
-            if matches!(
-                next,
-                Some(b'>') | Some(b' ') | Some(b'\t') | Some(b'\n') | Some(b'\r') | Some(b'/')
-            ) {
-                return lower[at..].find('>').map(|j| at + j + 1);
+    let mut at = 0;
+    for (name, _, end) in crate::html::tags(&lower) {
+        match name {
+            "html" => at = end,
+            "head" => {
+                at = end;
+                break;
             }
-            from = at + name.len();
+            "body" => break,
+            _ => {}
         }
-        None
-    };
-    let at = find_open("<head")
-        .or_else(|| find_open("<html"))
-        .unwrap_or(0);
+    }
     let mut out = String::with_capacity(html.len() + tag.len());
     out.push_str(&html[..at]);
     out.push_str(&tag);

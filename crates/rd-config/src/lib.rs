@@ -912,7 +912,7 @@ fn validate(
             start: p.start.clone(),
             upstream: p.upstream.clone(),
             ready: p.ready.clone().unwrap_or_else(|| "/".into()),
-            ready_timeout_s: p.ready_timeout_s,
+            ready_timeout_s: p.ready_timeout_s.clamp(1, 1800),
         });
         Frontend {
             source,

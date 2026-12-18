@@ -12,6 +12,7 @@
 
 pub mod csp;
 mod frontend;
+mod html;
 pub mod instrument;
 mod proxy;
 mod serve;
@@ -234,9 +235,9 @@ struct Window {
 #[derive(Default)]
 struct Registry {
     files: Vec<Vec<Option<String>>>,
-    /// sha256(path + content) -> (file index, instrumented body)
+    /// sha256(path + external map digest + content) -> (file index, instrumented body)
     cache: HashMap<String, (u32, Bytes)>,
-    /// sha256(path + content) of scripts served unchanged (nothing of ours in them).
+    /// sha256(path + external map digest + content) of scripts served unchanged (nothing of ours in them).
     passthrough: HashSet<String>,
     /// (code, file) -> message, once per file.
     warnings: BTreeMap<(String, String), String>,

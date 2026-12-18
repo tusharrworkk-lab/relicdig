@@ -470,3 +470,19 @@ e2e: { root: tests, runner: dotnet, command: dotnet test --no-build, project: te
 ";
     insta::assert_snapshot!(problems(dir.path(), "relicdig.yaml", text));
 }
+
+#[test]
+fn proxy_readiness_timeout_is_bounded() {
+    let dir = project();
+    for (requested, expected) in [(0, 1), (25, 25), (1801, 1800)] {
+        let yaml = FULL_YAML.replace(
+            "ready: /",
+            &format!("ready: /\n    ready_timeout_s: {requested}"),
+        );
+        let cfg = load_text(dir.path(), "relicdig.yaml", &yaml).unwrap();
+        assert_eq!(
+            cfg.frontend.unwrap().proxy.unwrap().ready_timeout_s,
+            expected
+        );
+    }
+}

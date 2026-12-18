@@ -290,8 +290,8 @@ impl SourceMap {
     pub fn lookup(&self, line: u32, col: u32) -> Option<(u32, u32, u32)> {
         let segs = self.lines.get(line as usize)?;
         let i = segs.partition_point(|s| s.gen_col <= col);
-        let before = segs[..i].iter().rev().find_map(|s| s.orig);
-        let found = before.or_else(|| segs[i..].iter().find_map(|s| s.orig))?;
+        // A one-field segment explicitly ends the previous mapping.
+        let found = segs[..i].last().or_else(|| segs.first())?.orig?;
         Some((found.0, found.1, found.2))
     }
 
@@ -301,9 +301,9 @@ impl SourceMap {
     pub fn lookup_shifted(&self, line: u32, col: u32) -> Option<(u32, u32, u32)> {
         let segs = self.lines.get(line as usize)?;
         let i = segs.partition_point(|s| s.gen_col <= col);
-        let seg = segs[..i].iter().rev().find(|s| s.orig.is_some())?;
+        let seg = segs[..i].last()?;
         let (src, oline, ocol, _) = seg.orig?;
-        Some((src, oline, ocol + (col - seg.gen_col)))
+        Some((src, oline, ocol.checked_add(col - seg.gen_col)?))
     }
 
     /// The source entry with `sourceRoot` applied, as the map gives it.
@@ -455,6 +455,20 @@ mod tests {
             b"{}"
         );
         assert_eq!(data_url("data:application/json,%7B%7D").unwrap(), b"{}");
+    }
+
+    #[test]
+    fn unmapped_segment_ends_coverage() {
+        let m = SourceMap::parse(
+            br#"{"version":3,"sources":["a.ts"],"names":[],"mappings":"AAAA,I,IAAI"}"#,
+        )
+        .unwrap();
+        assert_eq!(m.lookup(0, 3), Some((0, 0, 0)));
+        for col in 4..8 {
+            assert_eq!(m.lookup(0, col), None);
+            assert_eq!(m.lookup_shifted(0, col), None);
+        }
+        assert_eq!(m.lookup(0, 8), Some((0, 0, 4)));
     }
 
     #[test]

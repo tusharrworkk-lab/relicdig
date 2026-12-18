@@ -507,3 +507,31 @@ fn shop_vite_hot_reloads_through_the_gateway() {
     );
     assert_eq!(session["backend_blocks"], 4, "{session}");
 }
+
+#[test]
+fn shop_node_restarts_a_managed_frontend_after_a_crash() {
+    if !enabled() {
+        eprintln!("skipped: set RELICDIG_E2E=1");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let marker = tmp.path().join("frontend.marker");
+    let (code, results) = run(
+        "shop-node",
+        &["-c", "relicdig.dev-crash.yaml", "--filter", "coupon"],
+        &[("SHOP_CRASH_MARKER", &marker.to_string_lossy())],
+        &tmp.path().join("out"),
+    );
+    assert_eq!(code, 5);
+    let tests = results["tests"].as_array().unwrap();
+    assert_eq!(tests.len(), 2);
+    assert_eq!(tests[0]["status"], "infra_error");
+    assert!(
+        tests[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("frontend dev server exited")
+    );
+    assert_eq!(tests[1]["status"], "passed", "{results}");
+    assert_eq!(tests[1]["requests"].as_array().unwrap().len(), 1);
+}

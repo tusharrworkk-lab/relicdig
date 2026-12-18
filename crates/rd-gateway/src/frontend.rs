@@ -17,7 +17,7 @@ use axum::extract::Request;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
-use http_body_util::{BodyExt, Empty, Full};
+use http_body_util::{Empty, Full};
 use hyper_util::rt::TokioIo;
 use rd_scan::Lang;
 
@@ -138,20 +138,34 @@ pub(crate) async fn proxy(inner: &Inner, cfg: &ProxyConfig, req: Request<Body>) 
     };
     let mut headers = parts.headers.clone();
     strip_hop_by_hop(&mut headers);
-    // Always get a full body back, so what the browser caches is instrumented.
-    for h in [
-        "if-none-match",
-        "if-modified-since",
-        "if-match",
-        "if-unmodified-since",
-        "if-range",
-    ] {
-        headers.remove(h);
+    // Preserve validators and encoding negotiation for assets, HEAD and writes.
+    // A 304 for a document or module could reuse a previous session's counters.
+    let dest = headers
+        .get("sec-fetch-dest")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let document = headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("text/html"));
+    let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    if parts.method == Method::GET
+        && !headers.contains_key(header::RANGE)
+        && !library_path(&path)
+        && (document
+            || matches!(dest, "document" | "iframe" | "script" | "worker")
+            || matches!(
+                ext.as_str(),
+                "html" | "htm" | "js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx" | "vue" | "svelte"
+            ))
+    {
+        headers.remove(header::IF_NONE_MATCH);
+        headers.remove(header::IF_MODIFIED_SINCE);
+        headers.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("identity"),
+        );
     }
-    headers.insert(
-        header::ACCEPT_ENCODING,
-        HeaderValue::from_static("identity"),
-    );
     set_host(&mut headers, &up);
     let Ok(uri) = format!("http://{}{}", up.authority, pq).parse::<hyper::Uri>() else {
         return StatusCode::BAD_REQUEST.into_response();
@@ -178,16 +192,7 @@ pub(crate) async fn proxy(inner: &Inner, cfg: &ProxyConfig, req: Request<Body>) 
         }
     };
     let (mut rparts, rbody) = resp.into_parts();
-    let bytes = match rbody.collect().await {
-        Ok(c) => c.to_bytes(),
-        Err(e) => {
-            tracing::warn!(error = %e, "dev server response failed");
-            return (StatusCode::BAD_GATEWAY, "dev server response failed").into_response();
-        }
-    };
     strip_hop_by_hop(&mut rparts.headers);
-    rparts.headers.remove(header::CONTENT_LENGTH);
-
     let ctype = rparts
         .headers
         .get(header::CONTENT_TYPE)
@@ -198,9 +203,37 @@ pub(crate) async fn proxy(inner: &Inner, cfg: &ProxyConfig, req: Request<Body>) 
     let is_js = ctype.contains("javascript")
         || ctype.contains("ecmascript")
         || (ctype.is_empty() && has_js_ext(&path));
-    if !rparts.status.is_success() || parts.method == Method::HEAD || !(is_html || is_js) {
-        return Response::from_parts(rparts, Body::from(bytes));
+    // Streams such as EventSource may never finish. Only buffer rewrite candidates.
+    let foreign_charset = ctype
+        .split(';')
+        .skip(1)
+        .filter_map(|p| p.split_once('='))
+        .any(|(k, v)| {
+            k.trim() == "charset"
+                && !matches!(
+                    v.trim().trim_matches(['\'', '"']),
+                    "utf-8" | "utf8" | "us-ascii"
+                )
+        });
+    if !rparts.status.is_success()
+        || rparts.status == StatusCode::PARTIAL_CONTENT
+        || parts.method == Method::HEAD
+        || !(is_html || (is_js && !library_path(&path)))
+        || foreign_charset
+    {
+        return Response::from_parts(rparts, Body::new(rbody));
     }
+    let bytes = match buffered(Body::new(rbody)).await {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            tracing::warn!(error = %e, "dev server response failed or exceeded 64 MiB");
+            return (
+                StatusCode::BAD_GATEWAY,
+                "dev server response failed or exceeded 64 MiB",
+            )
+                .into_response();
+        }
+    };
     let decoded = match decode(&rparts.headers, &bytes) {
         Ok(Some(d)) => Bytes::from(d),
         Ok(None) => bytes.clone(),
@@ -210,13 +243,16 @@ pub(crate) async fn proxy(inner: &Inner, cfg: &ProxyConfig, req: Request<Body>) 
         }
     };
     let new_body = if is_html {
-        Some(html(inner, &mut rparts.headers, &decoded))
+        std::str::from_utf8(&decoded)
+            .ok()
+            .map(|text| html(inner, &mut rparts.headers, text))
     } else {
         js(inner, cfg, &up, &path, &decoded).await
     };
     match new_body {
         Some(b) => {
             for h in [
+                header::CONTENT_LENGTH,
                 header::CONTENT_ENCODING,
                 header::ETAG,
                 header::LAST_MODIFIED,
@@ -230,6 +266,11 @@ pub(crate) async fn proxy(inner: &Inner, cfg: &ProxyConfig, req: Request<Body>) 
         }
         None => Response::from_parts(rparts, Body::from(bytes)),
     }
+}
+
+// Bound compressed bytes too, including chunked bodies with no Content-Length.
+async fn buffered(body: Body) -> Result<Bytes, axum::Error> {
+    axum::body::to_bytes(body, MAX_BODY).await
 }
 
 fn has_js_ext(path: &str) -> bool {
@@ -280,8 +321,7 @@ fn decode(headers: &HeaderMap, body: &[u8]) -> Result<Option<Vec<u8>>, String> {
     Ok(Some(out))
 }
 
-fn html(inner: &Inner, headers: &mut HeaderMap, body: &[u8]) -> Bytes {
-    let text = String::from_utf8_lossy(body);
+fn html(inner: &Inner, headers: &mut HeaderMap, text: &str) -> Bytes {
     let policies: Vec<String> = headers
         .get_all(header::CONTENT_SECURITY_POLICY)
         .iter()
@@ -300,9 +340,9 @@ fn html(inner: &Inner, headers: &mut HeaderMap, body: &[u8]) -> Bytes {
         .to_ascii_lowercase()
         .contains("content-security-policy")
     {
-        csp::rewrite_meta(&text, &inner.prelude_hash)
+        csp::rewrite_meta(text, &inner.prelude_hash)
     } else {
-        text.into_owned()
+        text.to_string()
     };
     Bytes::from(inject_prelude(&text, &inner.prelude))
 }
@@ -324,8 +364,20 @@ async fn js(
     path: &str,
     data: &[u8],
 ) -> Option<Bytes> {
-    let mut key_input = Vec::with_capacity(path.len() + 1 + data.len());
+    let text = std::str::from_utf8(data).ok()?;
+    let comment = srcmap::find_comment(text);
+    // External maps change independently of the bundle. Fetch once per request,
+    // before looking up either instrumented bytes or a previous pass-through.
+    let external = match (&comment, cfg.sourcemaps) {
+        (Some(c), true) if !c.url.starts_with("data:") => fetch_map(inner, up, path, &c.url).await,
+        _ => None,
+    };
+    let mut key_input = Vec::with_capacity(path.len() + 2 + data.len());
     key_input.extend_from_slice(path.as_bytes());
+    key_input.push(0);
+    if let Some((bytes, _)) = &external {
+        key_input.extend_from_slice(rd_model::sha256_hex(bytes).as_bytes());
+    }
     key_input.push(0);
     key_input.extend_from_slice(data);
     let key = rd_model::sha256_hex(&key_input);
@@ -337,14 +389,11 @@ async fn js(
             return None;
         }
     }
-    let text = match std::str::from_utf8(data) {
-        Ok(text) if !library_path(path) => text,
-        _ => {
-            if let Ok(mut reg) = inner.registry.write() {
-                reg.passthrough.insert(key);
-            }
-            return None;
-        }
+    let map = match (&comment, cfg.sourcemaps) {
+        (Some(c), true) if c.url.starts_with("data:") => srcmap::data_url(&c.url)
+            .and_then(|bytes| SourceMap::parse(&bytes))
+            .map(|m| (m, path.to_owned())),
+        _ => external.and_then(|(bytes, base)| SourceMap::parse(&bytes).map(|m| (m, base))),
     };
     // Reserve this file's index; an unused slot is harmless.
     let idx = {
@@ -352,7 +401,7 @@ async fn js(
         reg.files.push(Vec::new());
         (reg.files.len() - 1) as u32
     };
-    let result = instrument(inner, cfg, up, path, text, idx).await;
+    let result = instrument(inner, cfg, path, text, idx, comment, map);
     let mut reg = inner.registry.write().ok()?;
     match result {
         Some((ids, text)) => {
@@ -370,21 +419,15 @@ async fn js(
     }
 }
 
-/// Instrumented text and the block ID each generated block counts for;
-/// `None` when nothing in the file is ours.
-async fn instrument(
+fn instrument(
     inner: &Inner,
     cfg: &ProxyConfig,
-    up: &Upstream,
     path: &str,
     text: &str,
     idx: u32,
+    comment: Option<srcmap::MapComment>,
+    map: Option<(SourceMap, String)>,
 ) -> Option<(Vec<Option<String>>, String)> {
-    let comment = srcmap::find_comment(text);
-    let map = match (&comment, cfg.sourcemaps) {
-        (Some(c), true) => load_map(inner, up, path, &c.url).await,
-        _ => None,
-    };
     // Blank the old map comment out (same length, so every offset holds).
     let text: String = match &comment {
         Some(c) => {
@@ -575,16 +618,12 @@ pub(crate) fn join_url_path(base: &str, rel: &str) -> String {
     format!("/{}", segs.join("/"))
 }
 
-async fn load_map(
+async fn fetch_map(
     inner: &Inner,
     up: &Upstream,
     js_path: &str,
     url: &str,
-) -> Option<(SourceMap, String)> {
-    if url.starts_with("data:") {
-        let bytes = srcmap::data_url(url)?;
-        return SourceMap::parse(&bytes).map(|m| (m, js_path.to_string()));
-    }
+) -> Option<(Vec<u8>, String)> {
     let map_path = if let Some(rest) = url
         .strip_prefix("http://")
         .or_else(|| url.strip_prefix("https://"))
@@ -599,7 +638,7 @@ async fn load_map(
         join_url_path(js_path, url)
     };
     let bytes = fetch(inner, up, &map_path).await?;
-    SourceMap::parse(&bytes).map(|m| (m, map_path))
+    Some((bytes, map_path))
 }
 
 async fn fetch(inner: &Inner, up: &Upstream, path: &str) -> Option<Vec<u8>> {
@@ -625,7 +664,7 @@ async fn fetch(inner: &Inner, up: &Upstream, path: &str) -> Option<Vec<u8>> {
         return None;
     }
     let (parts, body) = resp.into_parts();
-    let bytes = body.collect().await.ok()?.to_bytes();
+    let bytes = buffered(Body::new(body)).await.ok()?;
     match decode(&parts.headers, &bytes) {
         Ok(Some(d)) => Some(d),
         Ok(None) => Some(bytes.to_vec()),
@@ -743,13 +782,9 @@ async fn tunnel(up: &Upstream, mut req: Request<Body>) -> Response {
         }
     };
     if resp.status() != StatusCode::SWITCHING_PROTOCOLS {
-        let (p, body) = resp.into_parts();
-        let bytes = body
-            .collect()
-            .await
-            .map(|c| c.to_bytes())
-            .unwrap_or_default();
-        return Response::from_parts(p, Body::from(bytes));
+        let (mut p, body) = resp.into_parts();
+        strip_hop_by_hop(&mut p.headers);
+        return Response::from_parts(p, Body::new(body));
     }
     let resp_headers = resp.headers().clone();
     let upstream_upgrade = hyper::upgrade::on(resp);
@@ -797,6 +832,11 @@ pub(crate) fn path_key(p: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn rejects_oversized_rewrite_bodies() {
+        assert!(buffered(Body::from(vec![0u8; MAX_BODY + 1])).await.is_err());
+    }
 
     #[test]
     fn upstream_parsing() {

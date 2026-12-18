@@ -283,7 +283,9 @@ async fn proxy_fixture(keep_maps: bool) -> ProxyFixture {
         e.write_all(inline.as_bytes()).unwrap();
         e.finish().unwrap()
     };
+    let map_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let upstream = Router::new().fallback(any(move |req: axum::extract::Request| {
+        let requests = map_requests.clone();
         let (inline, external, map, gz) = (inline.clone(), external.clone(), map.clone(), gz.clone());
         async move {
             let js = [(header::CONTENT_TYPE, "text/javascript")];
@@ -297,6 +299,30 @@ async fn proxy_fixture(keep_maps: bool) -> ProxyFixture {
                     "<!doctype html><html><head><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'self'\"></head><body><script type=\"module\" src=\"/src/app.ts\"></script></body></html>",
                 )
                     .into_response(),
+                "/src/change.js" => (js, format!("{APP_JS}//# sourceMappingURL=change.js.map\n")).into_response(),
+                "/src/change.js.map" => match requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed) {
+                    0 => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                    1 => map.into_response(),
+                    _ => identity_map(APP_JS, "/vendor/other.ts").into_response(),
+                },
+                "/events" => (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    axum::body::Body::new(OpenEvent(false)),
+                ).into_response(),
+                "/asset.png" if req.headers().contains_key(header::IF_NONE_MATCH) => {
+                    StatusCode::NOT_MODIFIED.into_response()
+                }
+                "/asset.png" => (
+                    [(header::ETAG, "\"v1\""), (header::CONTENT_TYPE, "image/png")],
+                    "asset",
+                ).into_response(),
+                "/partial.js" if req.headers().contains_key(header::IF_RANGE) => (
+                    StatusCode::PARTIAL_CONTENT, js, inline,
+                ).into_response(),
+                "/latin" => (
+                    [(header::CONTENT_TYPE, "text/html; charset=iso-8859-1")],
+                    vec![0xe9_u8],
+                ).into_response(),
                 "/src/app.ts" => (js, inline).into_response(),
                 "/src/ext.js" => (js, external).into_response(),
                 "/src/ext.js.map" => ([(header::CONTENT_TYPE, "application/json")], map).into_response(),
@@ -488,4 +514,96 @@ async fn proxy_passes_upgrades_through() {
         .unwrap()
         .unwrap();
     assert_eq!(&got, b"ping");
+}
+
+// Deliver one frame, then hold the connection open until the client disconnects.
+struct OpenEvent(bool);
+impl hyper::body::Body for OpenEvent {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
+        if self.0 {
+            return std::task::Poll::Pending;
+        }
+        self.0 = true;
+        std::task::Poll::Ready(Some(Ok(hyper::body::Frame::data(Bytes::from_static(
+            b"data: ready\n\n",
+        )))))
+    }
+}
+
+#[tokio::test]
+async fn first_event_arrives_while_upstream_is_open() {
+    let f = proxy_fixture(false).await;
+    let req = hyper::Request::get(format!("{}/events", f.gw.url()))
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let client = proxy::client();
+    let first = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut body = client.request(req).await.unwrap().into_body();
+        body.frame().await.unwrap().unwrap().into_data().unwrap()
+    })
+    .await
+    .expect("first event was buffered");
+    assert_eq!(first, "data: ready\n\n");
+}
+
+#[tokio::test]
+async fn external_map_can_appear_and_change_without_a_new_bundle() {
+    let f = proxy_fixture(false).await;
+    for expected in [0, 2, 0] {
+        let (_, _, js) = get_full(&f.gw, "/src/change.js").await;
+        assert_eq!(counters(&js).len(), expected);
+    }
+}
+
+#[tokio::test]
+async fn preserves_asset_validators_head_length_and_non_utf8_html() {
+    let f = proxy_fixture(false).await;
+    let client = proxy::client();
+    let url = format!("{}/asset.png", f.gw.url());
+    let req = hyper::Request::head(&url)
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp = client.request(req).await.unwrap();
+    assert_eq!(resp.headers()["content-length"], "5");
+    let req = hyper::Request::get(&url)
+        .header("if-none-match", resp.headers()["etag"].clone())
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    assert_eq!(client.request(req).await.unwrap().status(), 304);
+    let req = hyper::Request::get(format!("{}/latin", f.gw.url()))
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let bytes = client
+        .request(req)
+        .await
+        .unwrap()
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
+    assert_eq!(&bytes[..], &[0xe9]);
+}
+
+#[tokio::test]
+async fn partial_javascript_preserves_if_range_and_bytes() {
+    let f = proxy_fixture(false).await;
+    let req = hyper::Request::get(format!("{}/partial.js", f.gw.url()))
+        .header("range", "bytes=0-")
+        .header("if-range", "\"v1\"")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp = proxy::client().request(req).await.unwrap();
+    assert_eq!(resp.status(), 206);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let original = format!(
+        "{APP_JS}//# sourceMappingURL=data:application/json;base64,{}\n",
+        srcmap::base64_encode(identity_map(APP_JS, "app.ts").as_bytes())
+    );
+    assert_eq!(&bytes[..], original.as_bytes());
 }

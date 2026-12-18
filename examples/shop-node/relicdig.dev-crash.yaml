@@ -1,0 +1,12 @@
+# Test fixture. The managed frontend exits once on the first page request.
+version: 1
+project: shop-node-dev-crash
+frontend:
+  root: frontend/src
+  mode: proxy
+  proxy:
+    start: node tests/dev-crash.cjs
+    upstream: http://127.0.0.1:${PORT}
+    ready: /ready
+backend: { name: api, root: backend/src, runtime: node, entry: backend/src/server.js, routes: [/api] }
+e2e: { root: tests }

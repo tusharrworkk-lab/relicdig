@@ -148,34 +148,35 @@ pub fn allow_prelude(header: &str, hash: &str) -> String {
 }
 
 fn attr_value(tag: &str, lower: &str, name: &str) -> Option<(usize, usize, char)> {
-    let mut from = 0;
-    while let Some(i) = lower[from..].find(name) {
-        let at = from + i;
-        let before_ok = at == 0 || lower.as_bytes()[at - 1].is_ascii_whitespace();
-        let mut p = at + name.len();
-        let bytes = tag.as_bytes();
-        while p < bytes.len() && bytes[p].is_ascii_whitespace() {
-            p += 1;
+    // Walk complete attributes so a quoted value cannot supply a fake attribute.
+    let mut rest = &lower["<meta".len()..];
+    while !rest.is_empty() {
+        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '/');
+        let n = rest.find(|c: char| c.is_ascii_whitespace() || matches!(c, '=' | '>' | '/'))?;
+        if n == 0 {
+            return None;
         }
-        if before_ok && p < bytes.len() && bytes[p] == b'=' {
-            p += 1;
-            while p < bytes.len() && bytes[p].is_ascii_whitespace() {
-                p += 1;
-            }
-            let quote = *bytes.get(p)? as char;
-            if quote == '"' || quote == '\'' {
-                let start = p + 1;
-                let end = tag[start..].find(quote).map(|e| start + e)?;
-                return Some((start, end, quote));
-            }
-            let start = p;
-            let end = tag[start..]
-                .find(|c: char| c.is_ascii_whitespace() || c == '>')
-                .map(|e| start + e)
-                .unwrap_or(tag.len());
-            return Some((start, end, ' '));
+        let attr = &rest[..n];
+        rest = rest[n..].trim_ascii_start();
+        let Some(after) = rest.strip_prefix('=') else {
+            continue;
+        };
+        rest = after.trim_ascii_start();
+        let quote = rest.chars().next()?;
+        let quoted = matches!(quote, '"' | '\'');
+        if quoted {
+            rest = &rest[1..];
         }
-        from = at + name.len();
+        let len = if quoted {
+            rest.find(quote)?
+        } else {
+            rest.find(|c: char| c.is_ascii_whitespace() || c == '>')?
+        };
+        if attr == name {
+            let start = tag.len() - rest.len();
+            return Some((start, start + len, if quoted { quote } else { ' ' }));
+        }
+        rest = &rest[len + usize::from(quoted)..];
     }
     None
 }
@@ -193,13 +194,10 @@ pub fn rewrite_meta(html: &str, hash: &str) -> String {
     let lower = html.to_ascii_lowercase();
     let mut out = String::with_capacity(html.len() + 128);
     let mut last = 0;
-    let mut from = 0;
-    while let Some(i) = lower[from..].find("<meta") {
-        let start = from + i;
-        let Some(end) = lower[start..].find('>').map(|e| start + e + 1) else {
-            break;
-        };
-        from = end;
+    for (name, start, end) in crate::html::tags(&lower) {
+        if name != "meta" {
+            continue;
+        }
         let tag = &html[start..end];
         let tag_lower = &lower[start..end];
         let Some((hs, he, _)) = attr_value(tag, tag_lower, "http-equiv") else {
@@ -215,7 +213,7 @@ pub fn rewrite_meta(html: &str, hash: &str) -> String {
             continue;
         };
         let policy = html_unescape(&tag[cs..ce]);
-        let mut new = allow_prelude(&policy, hash);
+        let mut new = allow_prelude(&policy, hash).replace('&', "&amp;");
         new = match quote {
             '"' => new.replace('"', "&quot;"),
             '\'' => new.replace('\'', "&#39;"),
@@ -233,6 +231,15 @@ pub fn rewrite_meta(html: &str, hash: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_encoded_ampersands_and_ignores_attribute_samples() {
+        let tag =
+            r#"<meta title=' http-equiv="Content-Security-Policy" ' content="default-src self">"#;
+        assert_eq!(rewrite_meta(tag, H), tag);
+        let real = r#"<meta http-equiv="Content-Security-Policy" content="default-src https://a.test/?a&amp;b">"#;
+        assert!(rewrite_meta(real, H).contains("?a&amp;b"));
+    }
 
     const H: &str = "'sha256-abc='";
 
